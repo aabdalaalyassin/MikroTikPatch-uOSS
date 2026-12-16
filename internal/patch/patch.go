@@ -606,7 +606,7 @@ func replaceMIPSKey(old, new []byte, data []byte, name, arch string) []byte {
 		endian    binary.ByteOrder = binary.BigEndian
 		keyEndian binary.ByteOrder = binary.BigEndian
 	)
-	if arch == "mmips" || arch == "smips" {
+	if arch == "mmips" {
 		endian = binary.LittleEndian
 		keyEndian = binary.LittleEndian
 	}
