@@ -564,6 +564,12 @@ var keyMap = []int{28, 19, 25, 16, 14, 3, 24, 15, 22, 8, 6, 17, 11, 7, 9, 23,
 // the stored words as a set and rewrites the derivation, so both the pool
 // order and the instruction encoding may change between RouterOS builds.
 func ReplaceKeyArch(old, new []byte, data []byte, name, archEnv string) []byte {
+	patched, _ := replaceKeyArchWithMatch(old, new, data, name, archEnv)
+	return patched
+}
+
+func replaceKeyArchWithMatch(old, new []byte, data []byte, name, archEnv string) ([]byte, bool) {
+	original := data
 	oldChunks := chunk4(old)
 	newChunks := chunk4(new)
 	data = ReplaceChunks(oldChunks, newChunks, data, name)
@@ -590,9 +596,10 @@ func ReplaceKeyArch(old, new []byte, data []byte, name, archEnv string) []byte {
 	data = ReplaceChunks(oldShuffled, newShuffled, data, name)
 
 	if arch != "arm" && arch != "arm64" {
-		return data
+		return data, !bytes.Equal(data, original)
 	}
-	return replaceArmKey(old, new, data, name)
+	data = replaceArmKey(old, new, data, name)
+	return data, !bytes.Equal(data, original)
 }
 
 // replaceMIPSKey replaces public-key words materialised as MIPS LUI/ORI or

@@ -77,7 +77,7 @@ jobs:
           # Ubuntu noble's apt cannot resolve gcc-multilib and the aarch64
           # cross gcc in one transaction; install the two sets separately.
           sudo apt-get install -y --no-install-recommends \
-            build-essential liblzma-dev gcc-multilib libc6-dev-i386 wget
+            build-essential liblzma-dev gcc-multilib libc6-dev-i386 wget zip unzip
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           sudo apt-get install -y --no-install-recommends \
@@ -171,6 +171,35 @@ jobs:
           if [ "$BOOT_TEST" = "true" ]; then args+=(--boot-test --boot-test-timeout 1800); fi
           ./mikrotikpatch "${args[@]}"
 
+      - name: Patch Windows Netinstall
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/netinstall-$VERSION"
+          archive="$RUNNER_TEMP/netinstall-$VERSION.zip"
+          output="$GITHUB_WORKSPACE/publish/$VERSION/netinstall-$VERSION.zip"
+          mkdir -p "$work"
+          curl --fail --location --retry 3 --retry-all-errors \
+            --connect-timeout 30 --max-time 300 \
+            "https://download.mikrotik.com/routeros/$VERSION/netinstall-$VERSION.zip" \
+            --output "$archive"
+          unzip -tq "$archive"
+          mapfile -t entries < <(unzip -Z1 "$archive" | sort)
+          if [[ "${#entries[@]}" -ne 2 || "${entries[0]}" != "LICENSE.txt" || "${entries[1]}" != "netinstall.exe" ]]; then
+            echo "::error::unexpected Netinstall archive contents; refusing to publish unpatched files"
+            printf '  %s\n' "${entries[@]}"
+            exit 1
+          fi
+          unzip -q "$archive" -d "$work"
+          test -s "$work/netinstall.exe"
+          ./mikrotikpatch patch netinstall --keys-file keys.env \
+            --output "$work/netinstall-patched.exe" "$work/netinstall.exe"
+          mv "$work/netinstall-patched.exe" "$work/netinstall.exe"
+          (cd "$work" && zip -q "$output" LICENSE.txt netinstall.exe)
+          unzip -tq "$output"
+
       # List the checksums in the job summary so a downloaded asset can be
       # verified independently of the transfer.
       - name: Write the SHA-256 sums to the job summary
@@ -184,7 +213,7 @@ jobs:
             echo
             echo '```'
             (cd "publish/$VERSION" && sha256sum \
-              *.npk all_packages-*.zip chr-*.img.zip)
+              *.npk all_packages-*.zip chr-*.img.zip netinstall-*.zip)
             echo '```'
             echo
             echo 'The block can be saved and checked with: sha256sum -c <file>'
@@ -200,6 +229,7 @@ jobs:
             echo "Patched RouterOS $VERSION build."
             echo "- Architectures: x86, arm64, mipsbe, arm, mmips, smips, ppc (TileGX is not included)."
             echo "- CHR disk images: x86 and arm64."
+            echo "- Windows Netinstall resources are validated; the keyless TileGX resource is left unchanged."
             echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo ""
             cat "publish/$VERSION/CHANGELOG"
@@ -215,6 +245,7 @@ jobs:
             publish/${{ inputs.version }}/*.npk
             publish/${{ inputs.version }}/all_packages-*.zip
             publish/${{ inputs.version }}/chr-*.img.zip
+            publish/${{ inputs.version }}/netinstall-*.zip
           if-no-files-found: error
           # npk files and image zips are already compressed
           compression-level: 0
@@ -229,7 +260,7 @@ jobs:
           set -euo pipefail
           tag="v$VERSION"
           dir="publish/$VERSION"
-          assets=("$dir"/*.npk "$dir"/all_packages-*.zip "$dir"/chr-*.img.zip)
+          assets=("$dir"/*.npk "$dir"/all_packages-*.zip "$dir"/chr-*.img.zip "$dir"/netinstall-*.zip)
           extra=()
           case "$VERSION" in *beta*|*rc*) extra+=(--prerelease) ;; esac
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

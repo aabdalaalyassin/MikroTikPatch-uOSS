@@ -44,7 +44,25 @@ Requirements:
 
 # Patch every supported architecture (CHR images are available for x86/arm64).
 ./mikrotikpatch patch-v7 --version 7.24.4 --archs all --boot-test --legacy-bios
+
+# Patch the Windows Netinstall executable without overwriting the original.
+unzip netinstall-7.24.4.zip
+./mikrotikpatch patch netinstall --keys-file keys.env \
+  -O netinstall-patched.exe netinstall.exe
 ```
+
+## Windows Netinstall
+
+The Netinstall patch command validates and patches the known bootloader resources
+inside the official Windows `netinstall.exe`. It requires all nine known
+resource IDs and fails instead of producing an executable when a required
+resource cannot be validated. In the 7.25.3 Netinstall release, the TileGX
+resource contains no matching stock license key and is left unchanged. Linux
+`netinstall-cli` is not supported.
+
+Patching changes the PE image and invalidates the original Authenticode
+signature. The build workflow publishes a patched `netinstall-<version>.zip`
+alongside the RouterOS artifacts.
 
 ## patch-v7 options
 

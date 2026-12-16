@@ -1,6 +1,5 @@
-// Command mikrotikpatch is the one-stop tool for patching RouterOS v7 packages
-// and building CHR disk images: it replaces patch_v7.sh and the Python tools
-// (npk.py, patch.py, mikro.py, keygen.py, genkeys.py, boot_test.py).
+// Command mikrotikpatch patches RouterOS v7 packages and Windows Netinstall,
+// builds CHR disk images, and replaces the project's Python patching tools.
 package main
 
 import (
@@ -8,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +27,7 @@ Usage:
   mikrotikpatch npk sign [--buildtime <seconds>] <in.npk> [out.npk]
   mikrotikpatch npk extract <in.npk> <name> <out>
   mikrotikpatch patch npk [--buildtime <seconds>] [-O out.npk] <in.npk>
+  mikrotikpatch patch netinstall --keys-file keys.env -O out.exe <netinstall.exe>
   mikrotikpatch patch buildefi <kernel> <out.efi>
   mikrotikpatch genkeys [--out keys.env]
   mikrotikpatch keygen [chr|x86|--selftest|--print|--verify <file>]
@@ -216,10 +217,71 @@ func cmdNpk(args []string) int {
 
 func cmdPatch(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: mikrotikpatch patch npk|buildefi ...")
+		fmt.Fprintln(os.Stderr, "usage: mikrotikpatch patch npk|netinstall|buildefi ...")
 		return 2
 	}
 	switch args[0] {
+	case "netinstall":
+		fs := flag.NewFlagSet("patch netinstall", flag.ExitOnError)
+		out := fs.String("O", "", "patched output executable (required; input is never overwritten)")
+		fs.StringVar(out, "output", "", "patched output executable (required; input is never overwritten)")
+		keysFile := fs.String("keys-file", "keys.env", "env file with the license public keys")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 || strings.TrimSpace(*out) == "" {
+			fmt.Fprintln(os.Stderr, "usage: mikrotikpatch patch netinstall --keys-file keys.env -O out.exe <netinstall.exe>")
+			return 2
+		}
+		input := fs.Arg(0)
+		inputAbs, err := filepath.Abs(input)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: resolve input path: %v\n", err)
+			return 1
+		}
+		outputAbs, err := filepath.Abs(*out)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: resolve output path: %v\n", err)
+			return 1
+		}
+		if filepath.Clean(inputAbs) == filepath.Clean(outputAbs) {
+			fmt.Fprintln(os.Stderr, "ERROR: Netinstall output must not overwrite the input executable")
+			return 2
+		}
+		env := environ()
+		if file, err := keys.LoadEnvFile(*keysFile); err == nil {
+			env = keys.MergeEnv(file, os.Environ())
+		} else if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "ERROR: load keys file: %v\n", err)
+			return 1
+		}
+		oldKey, err := netinstallKey(env, "MIKRO_LICENSE_PUBLIC_KEY")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		newKey, err := netinstallKey(env, "CUSTOM_LICENSE_PUBLIC_KEY")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		data, err := os.ReadFile(input)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: read Netinstall: %v\n", err)
+			return 1
+		}
+		fmt.Printf("patching Netinstall resources in %s\n", input)
+		patched, err := patch.PatchNetinstallPE(data, []patch.KeyPair{{Old: oldKey, New: newKey}})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		if err := writePatchedFile(outputAbs, patched); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: write patched Netinstall: %v\n", err)
+			return 1
+		}
+		fmt.Printf("patched Netinstall written to %s\n", outputAbs)
+		return 0
 	case "npk":
 		fs := flag.NewFlagSet("patch npk", flag.ExitOnError)
 		out := fs.String("O", "", "output file (default: in place)")
@@ -268,6 +330,40 @@ func cmdPatch(args []string) int {
 		fmt.Fprintf(os.Stderr, "unknown patch command %q\n", args[0])
 		return 2
 	}
+}
+
+func netinstallKey(env map[string]string, name string) ([]byte, error) {
+	value := strings.TrimSpace(env[name])
+	key, err := hex.DecodeString(value)
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("%s must be 32 bytes of hex", name)
+	}
+	return key, nil
+}
+
+func writePatchedFile(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".mikrotikpatch-*")
+	if err != nil {
+		return err
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+	if err := file.Chmod(0o644); err != nil {
+		file.Close()
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
 }
 
 func cmdGenkeys(args []string) int {

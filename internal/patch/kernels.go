@@ -28,45 +28,53 @@ var (
 // PatchBzImage patches an x86 bzImage with its embedded initramfs.  arch is
 // the RouterOS architecture (ARCH-style, e.g. "x86" or "arm64").
 func PatchBzImage(data []byte, keys []KeyPair, arch string) ([]byte, error) {
+	patched, _, err := patchBzImageWithMatch(data, keys, arch)
+	return patched, err
+}
+
+func patchBzImageWithMatch(data []byte, keys []KeyPair, arch string) ([]byte, bool, error) {
 	const (
 		peTextSectionOffset       = 414
 		headerPayloadOffset       = 584
 		headerPayloadLengthOffset = headerPayloadOffset + 4
 	)
 	if len(data) < headerPayloadLengthOffset+4 {
-		return nil, errors.New("patch: bzImage too short")
+		return nil, false, errors.New("patch: bzImage too short")
 	}
 	textSectionRawData := binary.LittleEndian.Uint32(data[peTextSectionOffset:])
 	payloadOffset := int(textSectionRawData) + int(binary.LittleEndian.Uint32(data[headerPayloadOffset:]))
 	payloadLength := int(binary.LittleEndian.Uint32(data[headerPayloadLengthOffset:])) - 4
 	if payloadOffset < 0 || payloadOffset+payloadLength+4 > len(data) || payloadLength <= 0 {
-		return nil, errors.New("patch: invalid bzImage payload offsets")
+		return nil, false, errors.New("patch: invalid bzImage payload offsets")
 	}
 	zOutputLen := binary.LittleEndian.Uint32(data[payloadOffset+payloadLength:])
 	vmlinuxXZ := data[payloadOffset : payloadOffset+payloadLength]
 	vmlinux, err := lzma.Decode(vmlinuxXZ)
 	if err != nil {
-		return nil, fmt.Errorf("patch: decompress vmlinux: %w", err)
+		return nil, false, fmt.Errorf("patch: decompress vmlinux: %w", err)
 	}
 	if int(zOutputLen) != len(vmlinux) {
-		return nil, errors.New("patch: vmlinux size does not match the header")
+		return nil, false, errors.New("patch: vmlinux size does not match the header")
 	}
 
 	cpioOffset := bytes.Index(vmlinux, cpioHeaderMagic)
 	if cpioOffset < 0 {
-		return nil, errors.New("patch: cpio initramfs not found")
+		return nil, false, errors.New("patch: cpio initramfs not found")
 	}
 	initramfs := vmlinux[cpioOffset:]
 	cpioEnd := bytes.Index(initramfs, cpioFooterMagic)
 	if cpioEnd < 0 {
-		return nil, errors.New("patch: cpio trailer not found")
+		return nil, false, errors.New("patch: cpio trailer not found")
 	}
 	cpioEnd += len(cpioFooterMagic)
 	initramfs = initramfs[:cpioEnd]
 
 	newInitramfs := initramfs
+	matched := false
 	for _, k := range keys {
-		newInitramfs = ReplaceKeyArch(k.Old, k.New, newInitramfs, "initramfs", arch)
+		var changed bool
+		newInitramfs, changed = replaceKeyArchWithMatch(k.Old, k.New, newInitramfs, "initramfs", arch)
+		matched = matched || changed
 	}
 	newVmlinux := bytes.ReplaceAll(vmlinux, initramfs, newInitramfs)
 	newVmlinuxXZ, err := lzma.Encode(newVmlinux, lzma.Options{
@@ -78,10 +86,10 @@ func PatchBzImage(data []byte, keys []KeyPair, arch string) ([]byte, error) {
 		Check:    lzma.CheckCRC32,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("patch: compress vmlinux: %w", err)
+		return nil, false, fmt.Errorf("patch: compress vmlinux: %w", err)
 	}
 	if len(newVmlinuxXZ) > payloadLength {
-		return nil, fmt.Errorf("patch: new vmlinux.xz size is too big (%d > %d)", len(newVmlinuxXZ), payloadLength)
+		return nil, false, fmt.Errorf("patch: new vmlinux.xz size is too big (%d > %d)", len(newVmlinuxXZ), payloadLength)
 	}
 	newPayloadLength := len(newVmlinuxXZ) + 4
 
@@ -95,7 +103,7 @@ func PatchBzImage(data []byte, keys []KeyPair, arch string) ([]byte, error) {
 
 	newData := append([]byte(nil), data...)
 	binary.LittleEndian.PutUint32(newData[headerPayloadLengthOffset:], uint32(newPayloadLength))
-	return bytes.ReplaceAll(newData, vmlinuxXZ, newVmlinuxXZ), nil
+	return bytes.ReplaceAll(newData, vmlinuxXZ, newVmlinuxXZ), matched, nil
 }
 
 // PatchInitrdXZ replaces the keys in an XZ-compressed initrd and recompresses
@@ -103,6 +111,11 @@ func PatchBzImage(data []byte, keys []KeyPair, arch string) ([]byte, error) {
 // pad the result is zero-padded to the original length.  arch is the RouterOS
 // architecture (ARCH-style, e.g. "x86" or "arm64").
 func PatchInitrdXZ(initrdXZ []byte, keys []KeyPair, arch string, pad bool) ([]byte, error) {
+	patched, _, err := patchInitrdXZWithMatch(initrdXZ, keys, arch, pad)
+	return patched, err
+}
+
+func patchInitrdXZWithMatch(initrdXZ []byte, keys []KeyPair, arch string, pad bool) ([]byte, bool, error) {
 	initrd, err := lzma.Decode(initrdXZ)
 	if err != nil {
 		header := initrdXZ
@@ -113,11 +126,14 @@ func PatchInitrdXZ(initrdXZ []byte, keys []KeyPair, arch string, pad bool) ([]by
 		if len(footer) > 20 {
 			footer = footer[len(footer)-20:]
 		}
-		return nil, fmt.Errorf("patch: failed to decompress initrd (size %d, header %X, footer %X): %w",
+		return nil, false, fmt.Errorf("patch: failed to decompress initrd (size %d, header %X, footer %X): %w",
 			len(initrdXZ), header, footer, err)
 	}
+	matched := false
 	for _, k := range keys {
-		initrd = ReplaceKeyArch(k.Old, k.New, initrd, "initrd", arch)
+		var changed bool
+		initrd, changed = replaceKeyArchWithMatch(k.Old, k.New, initrd, "initrd", arch)
+		matched = matched || changed
 	}
 
 	compress := func(opt lzma.Options) ([]byte, error) {
@@ -127,7 +143,7 @@ func PatchInitrdXZ(initrdXZ []byte, keys []KeyPair, arch string, pad bool) ([]by
 	for preset := uint32(6); preset <= 9; preset++ {
 		r, err := compress(lzma.Options{Preset: preset, Check: lzma.CheckCRC32})
 		if err != nil {
-			return nil, fmt.Errorf("patch: compress initrd: %w", err)
+			return nil, false, fmt.Errorf("patch: compress initrd: %w", err)
 		}
 		if len(r) <= len(initrdXZ) {
 			result = r
@@ -143,16 +159,16 @@ func PatchInitrdXZ(initrdXZ []byte, keys []KeyPair, arch string, pad bool) ([]by
 			Check:    lzma.CheckCRC32,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("patch: compress initrd: %w", err)
+			return nil, false, fmt.Errorf("patch: compress initrd: %w", err)
 		}
 	}
 	if pad {
 		if len(result) > len(initrdXZ) {
-			return nil, fmt.Errorf("patch: new initrd xz size is too big (%d > %d)", len(result), len(initrdXZ))
+			return nil, false, fmt.Errorf("patch: new initrd xz size is too big (%d > %d)", len(result), len(initrdXZ))
 		}
 		result = append(result, make([]byte, len(initrdXZ)-len(result))...)
 	}
-	return result, nil
+	return result, matched, nil
 }
 
 // XZStream is a (start, end) span of an XZ stream in a byte slice.
@@ -196,73 +212,88 @@ func Find7zXZData(data []byte) []byte {
 // PatchELF patches the initramfs stream carried in an ELF kernel.  arch is the
 // RouterOS architecture (ARCH-style).
 func PatchELF(data []byte, keys []KeyPair, arch string) ([]byte, error) {
+	patched, _, err := patchELFWithMatch(data, keys, arch)
+	return patched, err
+}
+
+func patchELFWithMatch(data []byte, keys []KeyPair, arch string) ([]byte, bool, error) {
 	initrdXZ := Find7zXZData(data)
 	if len(initrdXZ) == 0 {
-		return nil, errors.New("patch: XZ initrd stream not found")
+		return nil, false, errors.New("patch: XZ initrd stream not found")
 	}
-	newXZ, err := PatchInitrdXZ(initrdXZ, keys, arch, true)
+	newXZ, matched, err := patchInitrdXZWithMatch(initrdXZ, keys, arch, true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return bytes.ReplaceAll(data, initrdXZ, newXZ), nil
+	return bytes.ReplaceAll(data, initrdXZ, newXZ), matched, nil
 }
 
 // PatchPE patches the initramfs inside a PE/EFI kernel image.
 func PatchPE(data []byte, keys []KeyPair, arch string) ([]byte, error) {
+	patched, _, err := patchPEWithMatch(data, keys, arch)
+	return patched, err
+}
+
+func patchPEWithMatch(data []byte, keys []KeyPair, arch string) ([]byte, bool, error) {
 	vmlinuxXZ := Find7zXZData(data)
 	if len(vmlinuxXZ) == 0 {
-		return nil, errors.New("patch: XZ vmlinux stream not found")
+		return nil, false, errors.New("patch: XZ vmlinux stream not found")
 	}
 	vmlinux, err := lzma.Decode(vmlinuxXZ)
 	if err != nil {
-		return nil, fmt.Errorf("patch: decompress vmlinux: %w", err)
+		return nil, false, fmt.Errorf("patch: decompress vmlinux: %w", err)
 	}
 	initrdOffset := bytes.Index(vmlinux, xzHeader)
 	if initrdOffset < 0 {
-		return nil, errors.New("patch: initramfs stream not found in vmlinux")
+		return nil, false, errors.New("patch: initramfs stream not found in vmlinux")
 	}
 	initrdEnd := bytes.Index(vmlinux[initrdOffset:], xzFooter)
 	if initrdEnd < 0 {
-		return nil, errors.New("patch: initramfs footer not found in vmlinux")
+		return nil, false, errors.New("patch: initramfs footer not found in vmlinux")
 	}
 	initrdSize := initrdEnd + len(xzFooter)
 	initrdXZ := vmlinux[initrdOffset : initrdOffset+initrdSize]
-	newInitrdXZ, err := PatchInitrdXZ(initrdXZ, keys, arch, true)
+	newInitrdXZ, matched, err := patchInitrdXZWithMatch(initrdXZ, keys, arch, true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	newVmlinux := bytes.ReplaceAll(vmlinux, initrdXZ, newInitrdXZ)
 	newVmlinuxXZ, err := lzma.Encode(newVmlinux, lzma.Options{Preset: 9, Check: lzma.CheckCRC32})
 	if err != nil {
-		return nil, fmt.Errorf("patch: compress vmlinux: %w", err)
+		return nil, false, fmt.Errorf("patch: compress vmlinux: %w", err)
 	}
 	if len(newVmlinuxXZ) > len(vmlinuxXZ) {
-		return nil, fmt.Errorf("patch: new vmlinux xz size is too big (%d > %d)", len(newVmlinuxXZ), len(vmlinuxXZ))
+		return nil, false, fmt.Errorf("patch: new vmlinux xz size is too big (%d > %d)", len(newVmlinuxXZ), len(vmlinuxXZ))
 	}
 	newVmlinuxXZ = append(newVmlinuxXZ, make([]byte, len(vmlinuxXZ)-len(newVmlinuxXZ))...)
-	return bytes.ReplaceAll(data, vmlinuxXZ, newVmlinuxXZ), nil
+	return bytes.ReplaceAll(data, vmlinuxXZ, newVmlinuxXZ), matched, nil
 }
 
 // PatchKernel dispatches on the container format.  arch is the RouterOS
 // architecture (ARCH-style, e.g. "x86" or "arm64").
 func PatchKernel(data []byte, keys []KeyPair, arch string) ([]byte, error) {
+	patched, _, err := patchKernelWithMatch(data, keys, arch)
+	return patched, err
+}
+
+func patchKernelWithMatch(data []byte, keys []KeyPair, arch string) ([]byte, bool, error) {
 	if len(data) >= 2 && data[0] == 'M' && data[1] == 'Z' {
 		if len(data) >= 60 && string(data[56:60]) == "ARM\x64" {
 			Logf("patching arm64 EFI kernel\n")
-			return PatchELF(data, keys, arch)
+			return patchELFWithMatch(data, keys, arch)
 		}
 		Logf("patching x86_64 bzImage kernel\n")
-		return PatchBzImage(data, keys, arch)
+		return patchBzImageWithMatch(data, keys, arch)
 	}
 	if bytes.HasPrefix(data, []byte{0x7F, 'E', 'L', 'F'}) {
 		Logf("patching ELF kernel\n")
-		return PatchELF(data, keys, arch)
+		return patchELFWithMatch(data, keys, arch)
 	}
 	if bytes.HasPrefix(data, []byte{0xFD, '7', 'z', 'X', 'Z'}) {
 		Logf("patching initrd\n")
-		return PatchInitrdXZ(data, keys, arch, false)
+		return patchInitrdXZWithMatch(data, keys, arch, false)
 	}
-	return nil, errors.New("patch: unknown kernel format")
+	return nil, false, errors.New("patch: unknown kernel format")
 }
 
 // peSection is a PE section table entry.
