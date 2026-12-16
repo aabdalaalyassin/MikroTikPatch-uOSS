@@ -602,9 +602,13 @@ func replaceMIPSKey(old, new []byte, data []byte, name, arch string) []byte {
 	if len(old) != 32 || len(new) != 32 {
 		return data
 	}
-	var endian binary.ByteOrder = binary.BigEndian
-	if arch == "mmips" {
+	var (
+		endian    binary.ByteOrder = binary.BigEndian
+		keyEndian binary.ByteOrder = binary.BigEndian
+	)
+	if arch == "mmips" || arch == "smips" {
 		endian = binary.LittleEndian
+		keyEndian = binary.LittleEndian
 	}
 
 	type mipsPair struct {
@@ -616,7 +620,7 @@ func replaceMIPSKey(old, new []byte, data []byte, name, arch string) []byte {
 	pairs := make([]mipsPair, 0, 8)
 	used := make(map[int]bool)
 	for i := 0; i < 32; i += 4 {
-		oldWord := binary.BigEndian.Uint32(old[i : i+4])
+		oldWord := keyEndian.Uint32(old[i : i+4])
 		lo := uint16(oldWord)
 		found := false
 		for off := 0; off+8 <= len(data); off += 4 {
@@ -648,7 +652,7 @@ func replaceMIPSKey(old, new []byte, data []byte, name, arch string) []byte {
 
 	out := append([]byte(nil), data...)
 	for i, pair := range pairs {
-		newWord := binary.BigEndian.Uint32(new[i*4 : i*4+4])
+		newWord := keyEndian.Uint32(new[i*4 : i*4+4])
 		hi, lo := mipsHighImmediate(newWord, pair.lowOp), uint16(newWord)
 		putMIPSWord(out, pair.luiOff, 0x3c000000|uint32(pair.rt)<<16|uint32(hi), endian)
 		putMIPSWord(out, pair.lowOff, pair.lowOp<<26|uint32(pair.rt)<<21|uint32(pair.rt)<<16|uint32(lo), endian)

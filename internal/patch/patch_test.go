@@ -184,14 +184,18 @@ func TestReplaceKeyArchMIPSInstructions(t *testing.T) {
 	old := mustHex("8E1067E4305FCDC0CFBF95C10F96E5DFE8C49AEF486BD1A4E2E96C27F01E3E32")
 	newKey := mustHex("c0ffee00deadbeef0123456789abcdeffedcba98765432100badf00dcafe1234")
 	for _, arch := range []string{"mipsbe", "mmips", "smips"} {
-		var endian binary.ByteOrder = binary.BigEndian
-		if arch == "mmips" {
+		var (
+			endian    binary.ByteOrder = binary.BigEndian
+			keyEndian binary.ByteOrder = binary.BigEndian
+		)
+		if arch == "mmips" || arch == "smips" {
 			endian = binary.LittleEndian
+			keyEndian = binary.LittleEndian
 		}
 		var data, want []byte
 		for i := 0; i < 32; i += 4 {
-			oldWord := binary.BigEndian.Uint32(old[i : i+4])
-			newWord := binary.BigEndian.Uint32(newKey[i : i+4])
+			oldWord := keyEndian.Uint32(old[i : i+4])
+			newWord := keyEndian.Uint32(newKey[i : i+4])
 			rt := 2
 			lowOldOp, lowNewOp := uint32(0x0d), uint32(0x0d)
 			if i == 0 || i == 24 {
